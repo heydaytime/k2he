@@ -52,7 +52,7 @@ until I update the pin myself.
 
 ```bash
 brew install qmk/qmk/qmk dfu-util
-git clone --recursive git@github.com:heydaytime/k2he.git ~/k2he
+git clone --recursive git@github.com:heydaytime/k2he.git ~/ProgrammingProjects/k2he
 ```
 
 No `qmk setup` is needed. The scripts always build against `firmware/`, whatever

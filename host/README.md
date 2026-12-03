@@ -8,7 +8,7 @@ repo (`keyboards/keychron/k2_he/ansi/keymaps/mylayout/features/key_signals.c`) a
 ## Install
 
 ```bash
-uv tool install --editable ~/k2he/host
+uv tool install --editable ~/ProgrammingProjects/k2he/host
 keysignal install     # starts at login via launchd; log: ~/Library/Logs/keysignal.log
 keysignal uninstall   # stops and removes it
 ```
@@ -110,10 +110,11 @@ new link. `--done-hours` changes how long finished threads stay lit.
 
 How it talks to T3: `POST /oauth/token` trades the pairing credential for a bearer
 token (scope `orchestration:read`), `POST /api/auth/websocket-ticket` gets a
-short-lived ticket, and `ws://…/ws?wsTicket=…` carries Effect RPC JSON messages:
-one `orchestration.subscribeShell` request, then a snapshot and thread updates,
-each acknowledged with an `Ack`. It follows T3 v0.0.42; when T3 changes this
-protocol, this module changes with it. It reconnects on its own when T3 or the
+short-lived ticket, and `ws://…/ws?wsTicket=…&orchestrationProtocol=2` carries Effect
+RPC JSON messages: one `orchestration.subscribeShell` request, then a snapshot and
+`thread.updated`/`thread.removed` events, each chunk acknowledged with an `Ack`. It
+speaks orchestration protocol 2; T3 refuses other versions with HTTP 426, and when
+T3 moves on, this module changes with it. It reconnects on its own when T3 or the
 keysignal service restarts, and its signals expire 90 seconds after the bridge
 stops.
 

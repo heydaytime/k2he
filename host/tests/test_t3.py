@@ -19,10 +19,10 @@ def iso(ts):
 def thread(id="t1", **fields):
     base = {
         "id": id, "title": "Fix login", "createdAt": iso(NOW - 3600),
-        "deletedAt": None, "archivedAt": None, "settledAt": None,
-        "session": {"status": "ready", "updatedAt": iso(NOW - 60)},
-        "latestTurn": {"state": "completed", "completedAt": iso(NOW - 60)},
-        "hasPendingApprovals": False, "hasPendingUserInput": False,
+        "updatedAt": iso(NOW - 60),
+        "deletedAt": None, "archivedAt": None, "settledAt": None, "settledOverride": None,
+        "status": "completed", "activityRunStatus": None, "latestRunCompletedAt": iso(NOW - 60),
+        "pendingRuntimeRequest": None, "pendingBackgroundTasks": [],
         "hasActionableProposedPlan": False, "interactionMode": "default",
     }
     base.update(fields)
@@ -118,30 +118,35 @@ def test_token_file_is_private(tmp_path):
 
 # ---- thread state -> signal ---------------------------------------------------
 
+APPROVAL = {"id": "r1", "kind": "command", "createdAt": iso(NOW - 10)}
+QUESTION = {"id": "r2", "kind": "user_input", "createdAt": iso(NOW - 10)}
+
+
 @pytest.mark.parametrize("fields, expected", [
     ({}, ("good", "solid", "done")),
-    ({"hasPendingApprovals": True}, ("alert", "blink", "needs approval")),
-    ({"hasPendingUserInput": True}, ("alert", "blink", "awaiting input")),
-    ({"session": {"status": "running"}, "latestTurn": {"state": "running", "completedAt": None}},
-     ("warn", "pulse", "working")),
-    ({"session": {"status": "starting"}, "latestTurn": None}, ("warn", "pulse", "working")),
+    ({"pendingRuntimeRequest": APPROVAL}, ("alert", "blink", "needs approval")),
+    ({"pendingRuntimeRequest": QUESTION}, ("alert", "blink", "awaiting input")),
+    ({"status": "running", "activityRunStatus": "running"}, ("warn", "pulse", "working")),
+    ({"status": "queued"}, ("warn", "pulse", "working")),
+    ({"status": "idle", "activityRunStatus": "starting"}, ("warn", "pulse", "working")),
     ({"interactionMode": "plan", "hasActionableProposedPlan": True}, ("alert", "blink", "plan ready")),
-    ({"backgroundLiveness": "working"}, ("warn", "pulse", "working in background")),
-    ({"latestTurn": {"state": "error", "completedAt": iso(NOW - 60)}}, ("alert", "solid", "failed")),
-    ({"session": {"status": "error", "updatedAt": iso(NOW - 60)}, "latestTurn": None},
-     ("alert", "solid", "failed")),
-    ({"latestTurn": {"state": "interrupted", "completedAt": iso(NOW - 60)}}, None),
-    ({"latestTurn": {"state": "completed", "completedAt": iso(NOW - 13 * 3600)}}, None),
-    ({"latestTurn": None, "session": None}, None),
+    ({"pendingBackgroundTasks": [{"id": "b"}]}, ("warn", "pulse", "working in background")),
+    ({"status": "failed"}, ("alert", "solid", "failed")),
+    ({"status": "failed", "latestRunCompletedAt": None}, ("alert", "solid", "failed")),
+    ({"status": "interrupted"}, None),
+    ({"status": "cancelled"}, None),
+    ({"status": "idle", "latestRunCompletedAt": None}, None),
+    ({"latestRunCompletedAt": iso(NOW - 13 * 3600)}, None),
     ({"settledAt": iso(NOW)}, None),
+    ({"settledAt": iso(NOW), "settledOverride": "active"}, ("good", "solid", "done")),
     ({"archivedAt": iso(NOW)}, None),
     ({"deletedAt": iso(NOW)}, None),
     ({"snoozedUntil": iso(NOW + 600)}, None),
     ({"snoozedUntil": iso(NOW - 600)}, ("good", "solid", "done")),
     # A snoozed thread still lights when it needs you.
-    ({"snoozedUntil": iso(NOW + 600), "hasPendingUserInput": True}, ("alert", "blink", "awaiting input")),
+    ({"snoozedUntil": iso(NOW + 600), "pendingRuntimeRequest": QUESTION}, ("alert", "blink", "awaiting input")),
     # Needing you outranks working.
-    ({"session": {"status": "running"}, "hasPendingApprovals": True}, ("alert", "blink", "needs approval")),
+    ({"status": "running", "pendingRuntimeRequest": APPROVAL}, ("alert", "blink", "needs approval")),
 ])
 def test_thread_state(fields, expected):
     assert t3.thread_state(thread(**fields), NOW) == expected
@@ -150,9 +155,9 @@ def test_thread_state(fields, expected):
 def test_desired_signals_most_urgent_first_with_titles():
     threads = {
         "done": thread("done"),
-        "busy": thread("busy", title="Refactor", session={"status": "running"}),
-        "ask": thread("ask", title="x" * 80, hasPendingUserInput=True),
-        "old": thread("old", latestTurn={"state": "completed", "completedAt": iso(NOW - 86400)}),
+        "busy": thread("busy", title="Refactor", status="running"),
+        "ask": thread("ask", title="x" * 80, pendingRuntimeRequest=QUESTION),
+        "old": thread("old", latestRunCompletedAt=iso(NOW - 86400)),
     }
     desired = t3.desired_signals(threads, NOW)
     assert list(desired) == ["ask", "busy", "done"]
@@ -267,15 +272,21 @@ def fake_t3_ws(script):
 
 def test_follow_shell_applies_snapshot_and_events_and_acks():
     snapshot = {"snapshotSequence": 5, "projects": [], "updatedAt": iso(NOW),
-                "threads": [thread("a"), thread("b", session={"status": "running"})]}
+                "threads": [thread("a"), thread("b", status="running"), thread("d")], "archivedThreads": []}
+    # A project refresh: same shape, empty thread list, must not clear the threads.
+    refresh = {**snapshot, "threads": []}
 
     def script(request_id):
-        yield {"_tag": "Chunk", "requestId": request_id,
-               "values": [{"kind": "snapshot", "snapshot": snapshot}]}
         yield {"_tag": "Chunk", "requestId": request_id, "values": [
-            {"kind": "thread-upserted", "sequence": 6, "thread": thread("c", hasPendingApprovals=True)},
-            {"kind": "thread-removed", "sequence": 7, "threadId": "a"},
-            {"kind": "project-upserted", "sequence": 8, "project": {"id": "p"}},
+            {"kind": "snapshot", "snapshot": snapshot},
+            {"kind": "snapshot", "snapshot": refresh, "resolvedRepositoryIdentityRoots": ["/p"]},
+        ]}
+        yield {"_tag": "Chunk", "requestId": request_id, "values": [
+            {"kind": "thread.updated", "sequence": 6, "location": "active",
+             "thread": thread("c", pendingRuntimeRequest=APPROVAL)},
+            {"kind": "thread.removed", "sequence": 7, "location": "active", "threadId": "a"},
+            {"kind": "thread.updated", "sequence": 8, "location": "archive", "thread": thread("d")},
+            {"kind": "project.updated", "sequence": 9, "project": {"id": "p"}},
         ]}
         yield {"_tag": "Exit", "requestId": request_id, "exit": {"_tag": "Failure", "cause": [
             {"_tag": "Fail", "error": {"_tag": "EnvironmentAuthorizationError", "message": "scope missing"}}]}}
@@ -292,7 +303,12 @@ def test_follow_shell_applies_snapshot_and_events_and_acks():
     assert request["_tag"] == "Request" and request["tag"] == "orchestration.subscribeShell"
     assert request["payload"] == {} and request["headers"] == []
     assert received[1:] == [{"_tag": "Ack", "requestId": request["id"]}] * 2
-    assert seen == [["a", "b"], ["b", "c"]]
+    assert seen == [["a", "b", "d"], ["b", "c"]]
+
+
+def test_snapshot_required_ends_the_stream():
+    with pytest.raises(t3.StreamEnded, match="fresh snapshot"):
+        t3.Shell().handle({"kind": "snapshot-required"})
 
 
 class SilentWs:

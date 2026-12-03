@@ -26,6 +26,10 @@ SIGNAL_TTL_S = 90
 PING_S = 20
 PONG_TIMEOUT_S = 60
 LABEL_MAX = 60
+# The orchestration protocol this bridge speaks; T3 refuses other versions with HTTP 426.
+ORCHESTRATION_PROTOCOL = 2
+# Thread statuses T3 counts as live work.
+LIVE_STATUSES = {"queued", "preparing", "starting", "running", "waiting"}
 
 
 class NotPaired(Exception):
@@ -161,37 +165,36 @@ def _ts(value):
 
 
 def thread_state(thread, now, done_window=DONE_HOURS * 3600):
-    """(level, pattern, what) for one T3 thread, or None when it should not be lit.
+    """(level, pattern, what) for one T3 thread shell (orchestration protocol 2), or None
+    when it should not be lit.
 
     Follows the order of T3's own sidebar status: needs-you first, then working,
     then a recent finish.
     """
-    if thread.get("deletedAt") or thread.get("archivedAt") or thread.get("settledAt"):
+    if thread.get("deletedAt") or thread.get("archivedAt"):
         return None
-    session = thread.get("session") or {}
-    status = session.get("status")
-    turn = thread.get("latestTurn") or {}
+    if thread.get("settledAt") and thread.get("settledOverride") != "active":
+        return None
+    status = thread.get("status")
 
-    if thread.get("hasPendingApprovals"):
-        return ("alert", "blink", "needs approval")
-    if thread.get("hasPendingUserInput"):
-        return ("alert", "blink", "awaiting input")
-    if status in ("running", "starting"):
+    request = thread.get("pendingRuntimeRequest")
+    if request:
+        return ("alert", "blink", "awaiting input" if request.get("kind") == "user_input" else "needs approval")
+    if status in LIVE_STATUSES or thread.get("activityRunStatus"):
         return ("warn", "pulse", "working")
-    if (thread.get("interactionMode") == "plan" and thread.get("hasActionableProposedPlan")
-            and turn.get("state") != "running"):
+    if thread.get("interactionMode") == "plan" and thread.get("hasActionableProposedPlan"):
         return ("alert", "blink", "plan ready")
-    if thread.get("backgroundLiveness") in ("working", "monitoring"):
+    if thread.get("pendingBackgroundTasks"):
         return ("warn", "pulse", "working in background")
 
     snoozed_until = _ts(thread.get("snoozedUntil"))
     if snoozed_until is not None and snoozed_until > now:
         return None
-    if turn.get("state") == "error" or status == "error":
-        finished = _ts(turn.get("completedAt")) or _ts(session.get("updatedAt"))
+    if status == "failed":
+        finished = _ts(thread.get("latestRunCompletedAt")) or _ts(thread.get("updatedAt"))
         what = ("alert", "solid", "failed")
-    elif turn.get("state") == "completed":
-        finished = _ts(turn.get("completedAt"))
+    elif status == "completed":
+        finished = _ts(thread.get("latestRunCompletedAt"))
         what = ("good", "solid", "done")
     else:
         return None
@@ -311,7 +314,7 @@ SUBSCRIBE_ID = "1"
 
 
 class Shell:
-    """T3's thread list as the shell stream describes it."""
+    """T3's active thread list as the shell stream describes it."""
 
     def __init__(self):
         self.threads = {}
@@ -319,11 +322,18 @@ class Shell:
     def handle(self, item):
         kind = item.get("kind")
         if kind == "snapshot":
-            self.threads = {t["id"]: t for t in item["snapshot"]["threads"]}
-        elif kind == "thread-upserted":
-            self.threads[item["thread"]["id"]] = item["thread"]
-        elif kind == "thread-removed":
+            # Snapshots naming resolved repository roots only refresh projects; their thread lists are empty.
+            if "resolvedRepositoryIdentityRoots" not in item:
+                self.threads = {t["id"]: t for t in item["snapshot"]["threads"]}
+        elif kind == "thread.updated":
+            if item["location"] == "active":
+                self.threads[item["thread"]["id"]] = item["thread"]
+            else:
+                self.threads.pop(item["thread"]["id"], None)
+        elif kind == "thread.removed":
             self.threads.pop(item["threadId"], None)
+        elif kind == "snapshot-required":
+            raise StreamEnded("T3 asked for a fresh snapshot")
 
 
 def _describe_exit(exit):
@@ -381,7 +391,7 @@ def _connect(origin, ticket):
     from websockets.sync.client import connect
 
     ws_origin = "ws" + origin[len("http"):] if origin.startswith("http") else origin
-    query = urllib.parse.urlencode({"wsTicket": ticket})
+    query = urllib.parse.urlencode({"wsTicket": ticket, "orchestrationProtocol": ORCHESTRATION_PROTOCOL})
     return connect(f"{ws_origin}/ws?{query}", open_timeout=10, max_size=None)
 
 
